@@ -13,7 +13,11 @@ from PIL import Image
 from ..base import BaseModel
 from ...utils.image_loader import ImageInput
 from .nn import RTDETRModel
+from .config import RTDETRConfig
 from ...validation.preprocessors import RTDETRValPreprocessor
+
+# Single source of truth for training defaults
+_TRAIN_DEFAULTS = RTDETRConfig()
 
 
 # Model configs — derived from official RT-DETR YAML configs
@@ -79,6 +83,33 @@ RTDETR_CONFIGS = {
         "num_decoder_layers": 6,
         "eval_idx": -1,
     },
+    "l": {
+        "backbone_type": "hgnetv2",
+        "backbone_arch": "L",
+        "backbone_freeze_at": 0,
+        "backbone_freeze_norm": True,
+        "backbone_pretrained": True,
+        "encoder_hidden_dim": 256,
+        "encoder_dim_feedforward": 1024,
+        "encoder_expansion": 1.0,
+        "decoder_hidden_dim": 256,
+        "num_decoder_layers": 6,
+        "eval_idx": -1,
+    },
+    "x": {
+        "backbone_type": "hgnetv2",
+        "backbone_arch": "X",
+        "backbone_freeze_at": 0,
+        "backbone_freeze_norm": True,
+        "backbone_pretrained": True,
+        "encoder_hidden_dim": 384,
+        "encoder_dim_feedforward": 2048,
+        "encoder_expansion": 1.0,
+        "decoder_hidden_dim": 256,
+        "decoder_dim_feedforward": 1024,
+        "num_decoder_layers": 6,
+        "eval_idx": -1,
+    },
 }
 
 
@@ -103,7 +134,16 @@ class LibreYOLORTDETR(BaseModel):
     # Class-level metadata
     FAMILY = "rtdetr"
     FILENAME_PREFIX = "LibreRTDETR"
-    INPUT_SIZES = {"r18": 640, "r34": 640, "r50": 640, "r50m": 640, "r101": 640}
+    INPUT_SIZES = {
+        "r18": 640,
+        "r34": 640,
+        "r50": 640,
+        "r50m": 640,
+        "r101": 640,
+        "l": 640,
+        "x": 640,
+    }
+    TRAIN_CONFIG = RTDETRConfig
     val_preprocessor_class = RTDETRValPreprocessor
 
     # =========================================================================
@@ -115,7 +155,8 @@ class LibreYOLORTDETR(BaseModel):
         """Detect RTDETR-specific keys in the state dict."""
         keys = set(weights_dict.keys())
         rtdetr_keys = {
-            "backbone.res_layers",
+            "backbone.res_layers",  # ResNet variants
+            "backbone.stages",  # HGNetv2 variants
             "encoder.input_proj",
             "decoder.dec_score_head",
             "decoder.enc_score_head",
@@ -130,6 +171,15 @@ class LibreYOLORTDETR(BaseModel):
     @classmethod
     def detect_size(cls, weights_dict: dict) -> Optional[str]:
         """Detect model size from weights."""
+        keys = set(weights_dict.keys())
+
+        # HGNetv2 backbone (l/x): distinguish by encoder hidden_dim (256 vs 384).
+        if any(k.startswith("backbone.stages") for k in keys):
+            for k, v in weights_dict.items():
+                if k == "encoder.input_proj.0.0.weight":
+                    return "x" if v.shape[0] == 384 else "l"
+            return "l"
+
         # Count decoder layers
         decoder_layer_keys = [
             k for k in weights_dict.keys() if k.startswith("decoder.decoder.layers.")
@@ -270,12 +320,27 @@ class LibreYOLORTDETR(BaseModel):
     def _init_model(self) -> nn.Module:
         """Initialize the RTDETR model."""
         cfg = RTDETR_CONFIGS[self.size]
+        backbone_kwargs: Dict[str, Any] = {}
+        if cfg.get("backbone_type") == "hgnetv2":
+            from .hgnetv2 import HGNetv2
+
+            backbone_kwargs["backbone"] = HGNetv2(
+                name=cfg["backbone_arch"],
+                return_idx=[1, 2, 3],
+                freeze_at=cfg["backbone_freeze_at"],
+                freeze_norm=cfg["backbone_freeze_norm"],
+                pretrained=cfg["backbone_pretrained"],
+            )
+        else:
+            backbone_kwargs.update(
+                backbone_depth=cfg["backbone_depth"],
+                backbone_freeze_at=cfg["backbone_freeze_at"],
+                backbone_freeze_norm=cfg["backbone_freeze_norm"],
+                backbone_pretrained=cfg["backbone_pretrained"],
+            )
         return RTDETRModel(
             num_classes=self.nb_classes,
-            backbone_depth=cfg["backbone_depth"],
-            backbone_freeze_at=cfg["backbone_freeze_at"],
-            backbone_freeze_norm=cfg["backbone_freeze_norm"],
-            backbone_pretrained=cfg["backbone_pretrained"],
+            **backbone_kwargs,
             hidden_dim=cfg["encoder_hidden_dim"],
             dim_feedforward=cfg["encoder_dim_feedforward"],
             expansion=cfg["encoder_expansion"],
@@ -422,23 +487,24 @@ class LibreYOLORTDETR(BaseModel):
         self,
         data: str,
         *,
-        epochs: int = 72,
-        batch: int = 4,
-        imgsz: int = 640,
-        lr0: float = 0.0001,
-        lr_backbone: float = 0.00001,
-        optimizer: str = "AdamW",
-        scheduler: str = "linear",
+        epochs: int = _TRAIN_DEFAULTS.epochs,
+        batch: int = _TRAIN_DEFAULTS.batch,
+        imgsz: int = _TRAIN_DEFAULTS.imgsz,
+        lr0: float = _TRAIN_DEFAULTS.lr0,
+        lr_backbone: float = _TRAIN_DEFAULTS.lr_backbone,
+        optimizer: str = _TRAIN_DEFAULTS.optimizer,
+        scheduler: str = _TRAIN_DEFAULTS.scheduler,
         device: str = "",
-        workers: int = 4,
-        seed: int = 0,
-        project: str = "runs/train",
-        name: str = "rtdetr_exp",
-        exist_ok: bool = False,
+        workers: int = _TRAIN_DEFAULTS.workers,
+        seed: int = _TRAIN_DEFAULTS.seed,
+        project: str = _TRAIN_DEFAULTS.project,
+        name: str = _TRAIN_DEFAULTS.name,
+        exist_ok: bool = _TRAIN_DEFAULTS.exist_ok,
         pretrained: bool = True,
-        resume: bool = False,
-        amp: bool = True,
-        patience: int = 50,
+        resume: bool = _TRAIN_DEFAULTS.resume,
+        amp: bool = _TRAIN_DEFAULTS.amp,
+        patience: int = _TRAIN_DEFAULTS.patience,
+        allow_download_scripts: bool = False,
         **kwargs,
     ) -> dict:
         """Train the RT-DETR model on a dataset.
@@ -470,7 +536,11 @@ class LibreYOLORTDETR(BaseModel):
         from libreyolo.data import load_data_config
 
         try:
-            data_config = load_data_config(data, autodownload=True)
+            data_config = load_data_config(
+                data,
+                autodownload=True,
+                allow_scripts=allow_download_scripts,
+            )
             data = data_config.get("yaml_file", data)
         except Exception as e:
             raise FileNotFoundError(f"Failed to load dataset config '{data}': {e}")
@@ -518,6 +588,7 @@ class LibreYOLORTDETR(BaseModel):
             resume=resume,
             amp=amp,
             patience=patience,
+            allow_download_scripts=allow_download_scripts,
             **kwargs,
         )
 

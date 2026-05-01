@@ -72,3 +72,6 @@ weights/Libre*/
 # Training-monitor status file written at the repo root when a run fails before
 # its run directory exists (see libreyolo/training/artifacts.py).
 /status.json
+
+analytics/
+.github/
